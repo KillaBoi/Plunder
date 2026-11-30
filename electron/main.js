@@ -217,7 +217,7 @@ async function electronLogin({ onStatus } = {}) {
   });
 }
 
-function createMainWindow(port) {
+function createMainWindow(port, capability) {
   mainWindow = new BrowserWindow({
     width: 1400,
     height: 940,
@@ -241,7 +241,7 @@ function createMainWindow(port) {
       shell.openExternal(url);
     }
   });
-  mainWindow.loadURL(`http://127.0.0.1:${port}`);
+  mainWindow.loadURL(`http://127.0.0.1:${port}/#capability=${encodeURIComponent(capability)}`);
   mainWindow.once('ready-to-show', () => mainWindow.show());
   mainWindow.on('closed', () => {
     mainWindow = null;
@@ -267,14 +267,15 @@ if (!gotLock) {
     epicSession().setUserAgent(UA);
     spoofImageReferer(epicSession());
 
-    const { server, plunderer, port } = await startServer({
+    const { server, plunderer, port, capability } = await startServer({
       port: 0,
       quiet: true,
       loginProvider: electronLogin,
       transport: createTransport(),
       imageFetcher: createImageFetcher(),
     });
-    fs.writeFileSync(path.join(DATA_DIR, 'port.txt'), String(port));    createMainWindow(port);
+    fs.writeFileSync(path.join(DATA_DIR, 'port.txt'), String(port));
+    createMainWindow(port, capability);
 
     if (await hasEpicSession()) await captureSession().catch(() => {});
     plunderer.log('info', 'Plunder is ready. Press Log in if the shop does not load.');

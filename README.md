@@ -92,7 +92,7 @@ Then pick one:
 
 ```
 npm run electron      # desktop app, recommended
-npm start             # or the web UI at http://127.0.0.1:4173
+npm start             # or open the private web UI URL printed in the terminal
 ```
 
 > [!TIP]
