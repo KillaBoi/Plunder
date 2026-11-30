@@ -5,125 +5,345 @@ import { spawn } from 'node:child_process';
 import { IMG_CACHE_DIR, readJson, SESSION_FILE } from './config.js';
 
 const ALLOWED_HOSTS = /(^|\.)(ucs-images\.fortnite\.com|fortnite\.com|epicgames\.com|unrealengine\.com)$/;
+const ALLOWED_IMAGE_TYPES = new Set(['image/avif', 'image/gif', 'image/jpeg', 'image/png', 'image/webp']);
 const MAX_CONCURRENT = 3;
+const MAX_WAITING = 32;
+const MAX_REDIRECTS = 5;
 const SPACING_MS = 250;
+export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_CACHE_BYTES = 256 * 1024 * 1024;
+const MAX_CACHE_ITEMS = 500;
+const MAX_CACHE_AGE_MS = 30 * 24 * 60 * 60_000;
+const FAILURE_CACHE_AGE_MS = 10 * 60_000;
+const CURL_TRAILER_ALLOWANCE = 64 * 1024;
 
-export function isAllowedImageUrl(url) {
+export function canonicalImageUrl(value) {
   try {
-    const { protocol, hostname } = new URL(url);
-    if (protocol !== 'https:') return false;
-    const bare = hostname.replace(/^\./, '');
-    return ALLOWED_HOSTS.test(bare);
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return null;
+    if (!ALLOWED_HOSTS.test(parsed.hostname)) return null;
+    parsed.hash = '';
+    return parsed.href;
   } catch {
-    return false;
+    return null;
   }
 }
 
-function curlFetcher(url) {
-  const ua = readJson(SESSION_FILE, {})?.userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+export function isAllowedImageUrl(url) {
+  return canonicalImageUrl(url) !== null;
+}
+
+function allowedImageType(value) {
+  const type = String(value || '')
+    .split(';', 1)[0]
+    .trim()
+    .toLowerCase();
+  return ALLOWED_IMAGE_TYPES.has(type) ? type : null;
+}
+
+function curlFetcher(url, { maxBytes = MAX_IMAGE_BYTES } = {}) {
+  const ua =
+    readJson(SESSION_FILE, {})?.userAgent ||
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
   return new Promise((resolve, reject) => {
     const child = spawn(
       'curl',
-      ['-sS', '-L', '--max-time', '45', '-H', `User-Agent: ${ua}`, '-H', 'Referer: https://www.fortnite.com/item-shop', '-w', '\n__CT__%{content_type}\n__STATUS__%{http_code}', url],
-      { windowsHide: true, maxBuffer: 64 * 1024 * 1024 },
+      [
+        '-q',
+        '-sS',
+        '--max-time',
+        '45',
+        '--proto',
+        '=https',
+        '--max-filesize',
+        String(maxBytes),
+        '-H',
+        `User-Agent: ${ua}`,
+        '-H',
+        'Referer: https://www.fortnite.com/item-shop',
+        '-w',
+        '\n__CT__%{content_type}\n__STATUS__%{http_code}\n__REDIRECT__%{redirect_url}',
+        '--',
+        url,
+      ],
+      { windowsHide: true },
     );
     const chunks = [];
+    let size = 0;
     let err = '';
-    child.stdout.on('data', (d) => chunks.push(d));
-    child.stderr.on('data', (d) => (err += d));
-    child.on('error', reject);
+    let tooLarge = false;
+    let settled = false;
+
+    const finish = (callback) => {
+      if (settled) return;
+      settled = true;
+      callback();
+    };
+
+    child.stdout.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes + CURL_TRAILER_ALLOWANCE) {
+        tooLarge = true;
+        child.kill();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    child.stderr.on('data', (chunk) => {
+      if (err.length < 8192) err += chunk.toString('utf8', 0, 8192 - err.length);
+    });
+    child.on('error', (error) => finish(() => reject(error)));
     child.on('close', (code) => {
-      if (code !== 0) return reject(new Error(`curl ${code}: ${err.trim()}`));
-      const buf = Buffer.concat(chunks);
-      const marker = buf.lastIndexOf('\n__CT__');
-      if (marker === -1) return reject(new Error('Unexpected curl output'));
-      const tail = buf.slice(marker).toString('utf8');
-      const status = Number((tail.match(/__STATUS__(\d+)/) || [])[1] || 0);
-      const type = (tail.match(/__CT__([^\n]*)/) || [])[1] || '';
-      resolve({ status, type, body: buf.subarray(0, marker) });
+      if (tooLarge) {
+        const error = new Error('Image exceeds the download limit');
+        error.code = 'image_too_large';
+        return finish(() => reject(error));
+      }
+      if (code !== 0) return finish(() => reject(new Error(`curl ${code}: ${err.trim()}`)));
+
+      const output = Buffer.concat(chunks, size);
+      const marker = output.lastIndexOf('\n__CT__');
+      if (marker === -1) return finish(() => reject(new Error('Unexpected curl output')));
+      const trailer = output.subarray(marker).toString('utf8');
+      const status = Number((trailer.match(/__STATUS__(\d+)/) || [])[1] || 0);
+      const type = (trailer.match(/__CT__([^\n]*)/) || [])[1] || '';
+      const location = (trailer.match(/__REDIRECT__([^\n]*)/) || [])[1] || '';
+      const body = output.subarray(0, marker);
+      if (body.length > maxBytes) {
+        const error = new Error('Image exceeds the download limit');
+        error.code = 'image_too_large';
+        return finish(() => reject(error));
+      }
+      finish(() => resolve({ status, type, location, body }));
     });
   });
 }
 
 /**
- * Downloads item images once, caches them on disk and serves them to the UI so
- * the CDN's referer rules and rate limits stop mattering.
+ * Downloads item images into a bounded disk cache and serves them to the UI so
+ * the CDN's referer rules and rate limits are handled centrally.
  */
-export function createImageStore({ fetcher = curlFetcher } = {}) {
-  fs.mkdirSync(IMG_CACHE_DIR, { recursive: true });
+export function createImageStore({ fetcher = curlFetcher, cacheDir = IMG_CACHE_DIR } = {}) {
+  fs.mkdirSync(cacheDir, { recursive: true });
   const inflight = new Map();
   let active = 0;
   let lastStart = 0;
+  let cacheMutation = Promise.resolve();
   const waiting = [];
 
   const key = (url) => crypto.createHash('sha256').update(url).digest('hex');
-  const metaPath = (k) => path.join(IMG_CACHE_DIR, `${k}.json`);
-  const bodyPath = (k) => path.join(IMG_CACHE_DIR, `${k}.bin`);
+  const metaPath = (k) => path.join(cacheDir, `${k}.json`);
+  const bodyPath = (k) => path.join(cacheDir, `${k}.bin`);
 
-  function readDisk(k) {
+  function mutateCache(operation) {
+    const result = cacheMutation.then(operation);
+    cacheMutation = result.catch(() => {});
+    return result;
+  }
+
+  async function removeFile(file) {
     try {
-      const meta = readJson(metaPath(k), null);
-      if (!meta) return null;
-      if (meta.status !== 200) {
-        // Remember failures for 10 minutes so a broken URL is not refetched on every render.
-        return Date.now() - (meta.at || 0) < 10 * 60_000 ? { status: meta.status || 502, type: 'text/plain', body: Buffer.from('') } : null;
+      await fs.promises.unlink(file);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+
+  async function removeEntry(k) {
+    await Promise.all([removeFile(metaPath(k)), removeFile(bodyPath(k))]);
+  }
+
+  async function trimCache({ maxItems = MAX_CACHE_ITEMS, maxBytes = MAX_CACHE_BYTES } = {}) {
+    const entries = [];
+    let totalBytes = 0;
+    const now = Date.now();
+    const directory = await fs.promises.opendir(cacheDir);
+
+    for await (const dirent of directory) {
+      const metaMatch = /^([a-f0-9]{64})\.json$/.exec(dirent.name);
+      const bodyMatch = /^([a-f0-9]{64})\.bin$/.exec(dirent.name);
+
+      if (bodyMatch) {
+        try {
+          await fs.promises.access(metaPath(bodyMatch[1]));
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+          await removeFile(bodyPath(bodyMatch[1]));
+        }
+        continue;
       }
-      const body = fs.readFileSync(bodyPath(k));
-      if (!body.length) return null;
-      return { status: 200, type: meta.type, body };
+      if (!metaMatch) continue;
+
+      const k = metaMatch[1];
+      try {
+        const [rawMeta, metaStat] = await Promise.all([fs.promises.readFile(metaPath(k), 'utf8'), fs.promises.stat(metaPath(k))]);
+        const meta = JSON.parse(rawMeta);
+        const age = now - Number(meta.at);
+        const failureExpired = meta.status !== 200 && (!Number.isFinite(age) || age > FAILURE_CACHE_AGE_MS);
+        const successExpired = meta.status === 200 && (!Number.isFinite(age) || age > MAX_CACHE_AGE_MS);
+        if (failureExpired || successExpired) {
+          await removeEntry(k);
+          continue;
+        }
+
+        let bodyBytes = 0;
+        if (meta.status === 200) {
+          const bodyStat = await fs.promises.stat(bodyPath(k));
+          if (!allowedImageType(meta.type) || bodyStat.size < 1 || bodyStat.size > MAX_IMAGE_BYTES) {
+            await removeEntry(k);
+            continue;
+          }
+          bodyBytes = bodyStat.size;
+        } else {
+          await removeFile(bodyPath(k));
+        }
+
+        const entry = { key: k, bytes: metaStat.size + bodyBytes, lastAccess: metaStat.mtimeMs };
+        entries.push(entry);
+        totalBytes += entry.bytes;
+
+        while (entries.length > maxItems || totalBytes > maxBytes) {
+          entries.sort((a, b) => a.lastAccess - b.lastAccess || a.key.localeCompare(b.key));
+          const victim = entries.shift();
+          totalBytes -= victim.bytes;
+          await removeEntry(victim.key);
+        }
+      } catch {
+        await removeEntry(k);
+      }
+    }
+  }
+
+  async function readDisk(k, url) {
+    try {
+      const meta = JSON.parse(await fs.promises.readFile(metaPath(k), 'utf8'));
+      const age = Date.now() - Number(meta.at);
+      if (canonicalImageUrl(meta.url) !== url) return null;
+      if (meta.status !== 200) {
+        if (!Number.isFinite(age) || age > FAILURE_CACHE_AGE_MS) return null;
+        void fs.promises.utimes(metaPath(k), new Date(), new Date()).catch(() => {});
+        return { status: meta.status || 502, type: 'text/plain', body: Buffer.alloc(0) };
+      }
+      if (!Number.isFinite(age) || age > MAX_CACHE_AGE_MS) return null;
+
+      const type = allowedImageType(meta.type);
+      const bodyStat = await fs.promises.stat(bodyPath(k));
+      if (!type || bodyStat.size < 1 || bodyStat.size > MAX_IMAGE_BYTES) return null;
+      void fs.promises.utimes(metaPath(k), new Date(), new Date()).catch(() => {});
+      return { status: 200, type, file: bodyPath(k) };
     } catch {
       return null;
     }
   }
 
-  function schedule(fn) {
-    return new Promise((resolve, reject) => {
-      const run = async () => {
-        const wait = Math.max(0, lastStart + SPACING_MS - Date.now());
-        if (wait) await new Promise((r) => setTimeout(r, wait));
-        lastStart = Date.now();
+  async function persist(k, meta, body = null) {
+    const encodedMeta = Buffer.from(JSON.stringify(meta));
+    const incomingBytes = encodedMeta.length + (body?.length || 0);
+    if (incomingBytes > MAX_CACHE_BYTES) return false;
+
+    try {
+      await mutateCache(async () => {
+        await removeEntry(k);
+        await trimCache({ maxItems: MAX_CACHE_ITEMS - 1, maxBytes: MAX_CACHE_BYTES - incomingBytes });
         try {
-          resolve(await fn());
-        } catch (e) {
-          reject(e);
-        } finally {
-          active--;
-          if (waiting.length) waiting.shift()();
+          if (body) await fs.promises.writeFile(bodyPath(k), body);
+          await fs.promises.writeFile(metaPath(k), encodedMeta);
+        } catch (error) {
+          await removeEntry(k).catch(() => {});
+          throw error;
         }
-      };
-      if (active < MAX_CONCURRENT) {
-        active++;
-        run();
-      } else {
-        waiting.push(run);
-      }
-    });
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
-  async function get(url) {
-    if (!isAllowedImageUrl(url)) return { status: 400, type: 'text/plain', body: Buffer.from('not allowed') };
+  async function fetchAllowed(initialUrl) {
+    let currentUrl = initialUrl;
+    for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
+      const result = await fetcher(currentUrl, { maxBytes: MAX_IMAGE_BYTES });
+      if (result.status < 300 || result.status >= 400) return result;
+      if (!result.location || redirects === MAX_REDIRECTS) return { status: 502, type: 'text/plain', body: Buffer.alloc(0) };
+
+      let nextUrl;
+      try {
+        nextUrl = canonicalImageUrl(new URL(result.location, currentUrl).href);
+      } catch {
+        nextUrl = null;
+      }
+      if (!nextUrl) return { status: 502, type: 'text/plain', body: Buffer.alloc(0) };
+      currentUrl = nextUrl;
+    }
+    return { status: 502, type: 'text/plain', body: Buffer.alloc(0) };
+  }
+
+  function pump() {
+    while (active < MAX_CONCURRENT && waiting.length) {
+      const job = waiting.shift();
+      active++;
+      void (async () => {
+        const now = Date.now();
+        const startAt = Math.max(now, lastStart + SPACING_MS);
+        lastStart = startAt;
+        if (startAt > now) await new Promise((resolve) => setTimeout(resolve, startAt - now));
+        try {
+          job.resolve(await job.fn());
+        } catch (error) {
+          job.reject(error);
+        } finally {
+          active--;
+          pump();
+        }
+      })();
+    }
+  }
+
+  function schedule(fn) {
+    if (active >= MAX_CONCURRENT && waiting.length >= MAX_WAITING) return null;
+    const result = new Promise((resolve, reject) => waiting.push({ fn, resolve, reject }));
+    pump();
+    return result;
+  }
+
+  async function get(value) {
+    const url = canonicalImageUrl(value);
+    if (!url) return { status: 400, type: 'text/plain', body: Buffer.from('not allowed') };
+
     const k = key(url);
-    const cached = readDisk(k);
+    const cached = await readDisk(k, url);
     if (cached) return cached;
     if (inflight.has(url)) return inflight.get(url);
 
-    const p = schedule(async () => {
-      const result = await fetcher(url);
-      if (result.status === 200 && result.body?.length) {
-        fs.writeFileSync(bodyPath(k), result.body);
-        fs.writeFileSync(metaPath(k), JSON.stringify({ url, status: 200, type: result.type, at: Date.now() }));
-        return { status: 200, type: result.type, body: result.body };
+    const scheduled = schedule(async () => {
+      let result;
+      try {
+        result = await fetchAllowed(url);
+      } catch {
+        await persist(k, { url, status: 502, type: 'text/plain', at: Date.now() });
+        return { status: 502, type: 'text/plain', body: Buffer.alloc(0) };
       }
-      fs.writeFileSync(metaPath(k), JSON.stringify({ url, status: result.status || 502, type: result.type, at: Date.now() }));
-      return { status: result.status || 502, type: result.type || 'text/plain', body: Buffer.from('') };
+
+      const type = allowedImageType(result.type);
+      if (result.status === 200 && type && result.body?.length && result.body.length <= MAX_IMAGE_BYTES) {
+        const saved = await persist(k, { url, status: 200, type, at: Date.now() }, result.body);
+        return saved ? { status: 200, type, file: bodyPath(k) } : { status: 502, type: 'text/plain', body: Buffer.alloc(0) };
+      }
+
+      const status = result.status === 200 ? 502 : result.status || 502;
+      await persist(k, { url, status, type: type || 'text/plain', at: Date.now() });
+      return { status, type: type || 'text/plain', body: Buffer.alloc(0) };
     });
-    inflight.set(url, p);
+    if (!scheduled) return { status: 503, type: 'text/plain', body: Buffer.alloc(0) };
+
+    inflight.set(url, scheduled);
     try {
-      return await p;
+      return await scheduled;
     } finally {
       inflight.delete(url);
     }
   }
 
+  void mutateCache(() => trimCache()).catch(() => {});
   return { get };
 }

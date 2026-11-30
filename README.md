@@ -92,7 +92,7 @@ Then pick one:
 
 ```
 npm run electron      # desktop app, recommended
-npm start             # or the web UI at http://127.0.0.1:4173
+npm start             # or open the authenticated web UI URL printed by the server
 ```
 
 > [!TIP]
@@ -185,7 +185,7 @@ The claim runner takes every `free` offer, sorts bundles to the front (a bundle 
 
 ![Bundle detail view](docs/bundle-view.png)
 
-Item artwork is proxied through the local server and cached in `data/img-cache/`. Epic's image CDN only serves requests referred from fortnite.com and started rate-limiting after a few hundred direct loads, so each image is downloaded exactly once, through the signed-in session with the right referer, and served from disk afterwards.
+Item artwork is proxied through the local server and cached in `data/img-cache/`. Epic's image CDN only serves requests referred from fortnite.com and started rate-limiting after a few hundred direct loads, so recently used images are reused from a size- and age-bounded local cache after being downloaded through the signed-in session with the right referer.
 
 ---
 

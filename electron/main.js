@@ -13,10 +13,11 @@ if (app.isPackaged) app.setName('Plunder');
 process.env.PLUNDER_DATA_DIR ||= app.isPackaged ? app.getPath('userData') : path.join(__dirname, '..', 'data');
 fs.mkdirSync(process.env.PLUNDER_DATA_DIR, { recursive: true });
 
-const [{ startServer }, { BASE_URL, COOKIE_JAR, DATA_DIR, SESSION_FILE }, { writeCookieJar }] = await Promise.all([
+const [{ startServer }, { BASE_URL, COOKIE_JAR, DATA_DIR, SESSION_FILE }, { writeCookieJar }, { MAX_IMAGE_BYTES }] = await Promise.all([
   import('../src/server.js'),
   import('../src/config.js'),
   import('../src/session.js'),
+  import('../src/images.js'),
 ]);
 
 const PARTITION = 'persist:plunder';
@@ -77,11 +78,46 @@ function spoofImageReferer(ses) {
   });
 }
 
+async function readImageBody(res, maxBytes) {
+  const declaredLength = Number(res.headers.get('content-length'));
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    const error = new Error('Image exceeds the download limit');
+    error.code = 'image_too_large';
+    throw error;
+  }
+  if (!res.body) return Buffer.alloc(0);
+
+  const reader = res.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) {
+        await reader.cancel().catch(() => {});
+        const error = new Error('Image exceeds the download limit');
+        error.code = 'image_too_large';
+        throw error;
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, size);
+}
+
 function createImageFetcher() {
   const ses = epicSession();
-  return async (url) => {
-    const res = await ses.fetch(url, { credentials: 'include' });
-    return { status: res.status, type: res.headers.get('content-type') || '', body: Buffer.from(await res.arrayBuffer()) };
+  return async (url, { maxBytes = MAX_IMAGE_BYTES } = {}) => {
+    const res = await ses.fetch(url, { credentials: 'include', redirect: 'manual' });
+    const type = res.headers.get('content-type') || '';
+    const location = res.headers.get('location') || '';
+    if (res.status >= 300 && res.status < 400) return { status: res.status, type, location, body: Buffer.alloc(0) };
+    if (res.status !== 200) return { status: res.status, type, body: Buffer.alloc(0) };
+    return { status: res.status, type, body: await readImageBody(res, maxBytes) };
   };
 }
 
@@ -217,7 +253,7 @@ async function electronLogin({ onStatus } = {}) {
   });
 }
 
-function createMainWindow(port) {
+function createMainWindow(port, imageAuthToken) {
   mainWindow = new BrowserWindow({
     width: 1400,
     height: 940,
@@ -241,7 +277,7 @@ function createMainWindow(port) {
       shell.openExternal(url);
     }
   });
-  mainWindow.loadURL(`http://127.0.0.1:${port}`);
+  mainWindow.loadURL(`http://127.0.0.1:${port}/#imageToken=${imageAuthToken}`);
   mainWindow.once('ready-to-show', () => mainWindow.show());
   mainWindow.on('closed', () => {
     mainWindow = null;
@@ -267,14 +303,15 @@ if (!gotLock) {
     epicSession().setUserAgent(UA);
     spoofImageReferer(epicSession());
 
-    const { server, plunderer, port } = await startServer({
+    const { server, plunderer, port, imageAuthToken } = await startServer({
       port: 0,
       quiet: true,
       loginProvider: electronLogin,
       transport: createTransport(),
       imageFetcher: createImageFetcher(),
     });
-    fs.writeFileSync(path.join(DATA_DIR, 'port.txt'), String(port));    createMainWindow(port);
+    fs.writeFileSync(path.join(DATA_DIR, 'port.txt'), String(port));
+    createMainWindow(port, imageAuthToken);
 
     if (await hasEpicSession()) await captureSession().catch(() => {});
     plunderer.log('info', 'Plunder is ready. Press Log in if the shop does not load.');

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -13,7 +14,18 @@ export function startServer({ port = PORT, loginProvider = null, transport = nul
 
   const app = express();
   app.use(express.json({ limit: '1mb' }));
+  const imageAuthToken = crypto.randomBytes(32).toString('base64url');
   app.use(express.static(PUBLIC_DIR));
+
+  const canUseImageProxy = (req) => {
+    const fetchSite = req.get('Sec-Fetch-Site');
+    if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') return false;
+    const supplied = String(req.query.t || '');
+    if (!supplied) return false;
+    const actual = Buffer.from(supplied);
+    const expected = Buffer.from(imageAuthToken);
+    return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+  };
 
   const sseClients = new Set();
   const broadcast = (event, data) => {
@@ -52,12 +64,22 @@ export function startServer({ port = PORT, loginProvider = null, transport = nul
 
   // Item images are proxied and cached locally (see images.js).
   app.get('/img', async (req, res) => {
+    if (!canUseImageProxy(req)) return res.status(403).end();
     const url = String(req.query.u || '');
     try {
       const img = await images.get(url);
-      if (img.status !== 200) return res.status(img.status === 400 ? 400 : 502).end();
+      if (img.status !== 200) return res.status(img.status === 400 ? 400 : img.status === 503 ? 503 : 502).end();
       res.set('Content-Type', img.type || 'application/octet-stream');
-      res.set('Cache-Control', 'public, max-age=86400');
+      res.set('X-Content-Type-Options', 'nosniff');
+      res.set('Cache-Control', 'private, max-age=86400');
+      res.vary('Sec-Fetch-Site');
+      if (img.file) {
+        return res.sendFile(img.file, (error) => {
+          if (!error) return;
+          if (!res.headersSent) res.status(502).end();
+          else res.destroy(error);
+        });
+      }
       res.send(img.body);
     } catch {
       res.status(502).end();
@@ -154,12 +176,12 @@ export function startServer({ port = PORT, loginProvider = null, transport = nul
   return new Promise((resolve) => {
     const server = app.listen(port, '127.0.0.1', () => {
       const actualPort = server.address().port;
-      if (!quiet) console.log(`\n  Plunder running at http://127.0.0.1:${actualPort}\n`);
+      if (!quiet) console.log(`\n  Plunder running at http://127.0.0.1:${actualPort}/#imageToken=${imageAuthToken}\n`);
       plunderer.refreshShop().catch((err) => {
         if (err.code === 'not_logged_in') plunderer.log('warn', 'Not logged in yet. Open the app and press Log in.');
         else plunderer.log('error', `Initial shop refresh failed: ${err.message}`);
       });
-      resolve({ server, plunderer, port: actualPort });
+      resolve({ server, plunderer, port: actualPort, imageAuthToken });
     });
   });
 }

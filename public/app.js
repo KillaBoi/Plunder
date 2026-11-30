@@ -1,3 +1,8 @@
+const fragmentImageToken = new URLSearchParams(window.location.hash.slice(1)).get('imageToken') || '';
+if (fragmentImageToken) window.sessionStorage.setItem('plunderImageToken', fragmentImageToken);
+const imageToken = fragmentImageToken || window.sessionStorage.getItem('plunderImageToken') || '';
+if (fragmentImageToken) window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+
 const $ = (sel) => document.querySelector(sel);
 const grid = $('#grid');
 const empty = $('#empty');
@@ -69,7 +74,7 @@ const TYPE_LABELS = {
   microphone: 'Microphone', deck: 'DJ Deck', companion: 'Companion', spawner: 'Spawner', jamtrack: 'Jam Track',
 };
 const typeLabel = (t) => TYPE_LABELS[String(t || '').toLowerCase()] || String(t || '').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, (c) => c.toUpperCase()) || 'Item';
-const proxy = (u) => (u ? '/img?u=' + encodeURIComponent(u) : '');
+const proxy = (u) => (u && imageToken ? `/img?t=${encodeURIComponent(imageToken)}&u=${encodeURIComponent(u)}` : '');
 const bestSize = (r) => r?.xl || r?.lg || r?.md || r?.sm || r?.xs || r?.cosmo?.url || '';
 
 const modal = {
@@ -495,7 +500,7 @@ function makeTile(o, index, isNew) {
     img.decoding = 'async';
     img.alt = o.title;
     img.addEventListener('error', () => img.classList.add('hidden'));
-    img.src = '/img?u=' + encodeURIComponent(o.image);
+    img.src = proxy(o.image);
     media.appendChild(img);
   } else {
     const ph = document.createElement('div');
